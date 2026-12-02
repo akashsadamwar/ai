@@ -4,8 +4,8 @@ on:
   push:
     branches:
       - dev
-  # Pull requests run the test job only. Every job below is guarded on
-  # github.event_name, so a pull request never touches AWS.
+  # Pull requests test and build the package. The deploy job is guarded on
+  # github.event_name, so a pull request never deploys to AWS.
   pull_request:
     branches:
       - dev
@@ -55,7 +55,6 @@ jobs:
   build:
     name: Build & Package
     needs: test
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
 
     steps:
@@ -117,6 +116,7 @@ jobs:
   deploy:
     name: Deploy ${{ matrix.name }}
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       # One function failing must not cancel the deploy of the others.
