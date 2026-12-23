@@ -1,216 +1,697 @@
-# Saayam GroqAPI Lambda Service Documentation
+# Saayam For All AI Services (AWS Lambda)
 
-This document offers a complete overview of the Saayam GroqAPI service, detailing its purpose, architecture, and usage. It covers the project's aims and goals, completed work, code explanations, AWS access, test events, and future enhancements.
+A suite of serverless backend services built on AWS Lambda that provides context-aware AI capabilities, classification, search, and emergency contact resolution for the Saayam platform.
 
------
+These services run independently as separate Lambda functions or under a single unified routing Lambda function.
 
-## 1\. Project Aim and Goals
+---
 
-**Aim:** To build a serverless REST API that:
+## Architecture & Deployment Model
 
-  * **Classifies** user questions into predefined categories.
-  * **Generates** expert answers based on category, subject, and description.
-  * **Exposes** endpoints via AWS Lambda using Flask and Serverless WSGI.
+This codebase supports two hosting paradigms:
+1. **Unified Endpoint Routing**: Routing all service requests through a single entry point (`lambda_function.lambda_handler`) using a `"service"` selector parameter.
+2. **Independent Microservices (Recommended)**: Deploying five separate AWS Lambda functions sharing the same deployment package, each pointing to its own dedicated handler entry point.
 
-**Goals:**
+### Handlers & Configurations
 
-  * Provide a **zero-shot text classification** endpoint (`/predict_categories`).
-  * Provide a **context-aware answer generation** endpoint (`/generate_answer`).
-  * Securely integrate with the **Groq LLM service**.
-  * Enable easy deployment and maintenance via **AWS Lambda**.
+| Lambda Service | Entry Point Handler | Recommended Memory | Recommended Timeout |
+| :--- | :--- | :--- | :--- |
+| **Predict Category** | `lambda_function.predict_category_handler` (also serves `"mode": "volunteer_skills"`) | 256 MB | 15 seconds |
+| **Generate Subject** | `lambda_function.generate_subject_handler` | 256 MB | 15 seconds |
+| **Generate Answer** | `lambda_function.generate_answer_handler` | 1024 MB | 60 seconds |
+| **Emergency Contacts** | `lambda_function.emergency_contacts_handler` | 256 MB | 15 seconds |
+| **More Organizations** | `lambda_function.search_orgs_handler` | 512 MB | 45 seconds |
 
------
+---
 
-## 2\. What Has Been Done So Far
+## Project Structure
 
-  * Defined a list of **38 categories** spanning finance, education, health, sports, and more.
-  * Implemented **two Flask routes**:
-      * `/predict_categories` for category classification.
-      * `/generate_answer` for answer generation.
-  * Integrated the **Groq LLM client** (`openai/gpt-oss-20b`) for model inference.
-  * Packaged the Flask application for AWS Lambda with **`serverless_wsgi`**.
-  * Deployed the function to the `us-east-1` region under the Lambda name **`groqapi`**.
-
------
-
-## 3\. Code Explanation
-
-```python
-import os
-import json
-from flask import Flask, jsonify, request, make_response
-from groq import Groq
-import serverless_wsgi
-
-# Initialize Flask app and Groq client
-os.environ["GROQ_API_KEY"] = "*************************"
-client = Groq()
-app = Flask(__name__)
+```text
+ai/
+├── .github/workflows/
+│   └── deploy_aws_lambda.yml      # CI/CD pipeline deploying all 5 functions in parallel
+├── config/
+│   ├── category_with_desc.json    # Category mappings along with descriptions
+│   ├── all_prompts.py             # Prompts Database
+├── services/
+│   ├── emergency.py               # Emergency contact geolocation and lookup logic
+│   ├── emergency_numbers.json     # Global emergency numbers database by country/state/city
+│   ├── classification_service.py  # Category prediction algorithms
+│   └── skill_suggestion_service.py # Volunteer skill suggestions (predict_category mode "volunteer_skills")
+├── utils/
+│   ├── categories.py              # Category mappings
+│   ├── client.py                  # SSM Parameter Store LLM client bootstrap (Groq/Gemini)
+│   ├── generate_answer_service.py # Core answer generation service
+│   ├── request_db.py              # Database request details fetcher
+│   ├── search_orgs.py             # More Organizations (search nonprofits/for-profits)
+│   └── subject_generator.py       # Subject line generation service
+├── lambda_function.py             # Entry points for all AWS Lambda functions
+├── requirements.txt               # Pipeline dependencies
+└── README.md                      # This file
 ```
 
-  * **`Flask`** handles routing.
-  * **`Groq`** is the LLM client; the API key is set via an environment variable.
-  * **`serverless_wsgi`** adapts Flask for Lambda.
+---
 
-### 3.1 `/predict_categories` Endpoint
+## Environment & Secrets Configuration
 
-```python
-@app.route('/predict_categories', methods=['POST'])
-def predict_categories_api():
-    data = request.get_json()
-    subject = data.get("subject")
-    description = data.get("description")
+All services leverage **AWS SSM Parameter Store** (and IAM Roles) to access keys rather than exposing them as raw environment variables.
+* **SSM Parameter Names**:
+  - `/dev/saayam/GenAI/groq/key` (Groq API Key)
+  - `/dev/saayam/GenAI/gemini/key` (Gemini API Key)
 
-    if not subject or not description:
-        return jsonify({"error": "Subject and description are required"}), 400
+---
 
-    try:
-        predicted_categories = predict_categories(subject, description)
-        response = jsonify(predicted_categories)
-        response.headers['Access-Control-Allow-Origin'] = '*'
-        return response
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-```
+## Service Details & curl Test Cases
 
-  * **Validates** input.
-  * Calls helper `predict_categories` to get up to three valid categories.
-  * Returns a JSON array of category strings.
+### 1. Predict Category
+Classifies description text into a ranked list of help categories.
 
-### 3.2 `/generate_answer` Endpoint
-
-```python
-@app.route('/generate_answer', methods=['POST'])
-def generate_answer_api():
-    data = request.get_json()
-    category = data.get("category")
-    subject = data.get("subject")
-    question = data.get("description")
-
-    if not category or not subject or not question:
-        return jsonify({"error": "Category, subject, and description are required"}), 400
-
-    try:
-        answer = chat_with_llama(category, subject, question)
-        response = jsonify(answer)
-        response.headers['Access-Control-Allow-Origin'] = '*'
-        return response
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-```
-
-  * **Validates** category, subject, and question.
-  * Uses `chat_with_llama` helper to build the prompt and fetch the answer.
-
-### 3.3 Helper Functions
-
-```python
-def predict_categories(subject, description):
-    prompt = f"""
-    You are a zero-shot text classifier that classifies user input into exactly three categories from the predefined list below. Respond ONLY with a comma-separated list of categories. Do not include any additional text or explanations.
-
-    Categories: {", ".join(categories)}
-
-    User Input:
-    Subject: {subject}
-    Description: {description}
-
-    Output (comma-separated categories):
-    """
-
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.5,
-        top_p=0.3
-    )
-
-    raw_output = response.choices[0].message.content.strip()
-    parts = [c.strip() for c in raw_output.split(",")]
-    valid_categories = [c for c in parts if c in categories]
-    return valid_categories[:3]
-```
-
-  * Builds a **zero-shot prompt**.
-  * Parses output and filters to valid categories.
-
-<!-- end list -->
-
-```python
-category_prompts = { ... }  # Mapping of category to role-specific system prompts
-
-def chat_with_llama(category, subject, description):
-    role_prompt = category_prompts.get(category, "You are a helpful expert from Saayam. Answer clearly.")
-    full_prompt = f"{role_prompt}\n\nSubject: {subject}\nQuestion: {description}"
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=[{"role": "user", "content": full_prompt}],
-        temperature=0.7
-    )
-    return response.choices[0].message.content.strip()
-```
-
-  * `category_prompts` defines **tailored role prompts** per category.
-  * `chat_with_llama` constructs the final prompt and returns the LLM response.
-
-### 3.4 AWS Lambda Handler
-
-```python
-def lambda_handler(event, context):
-    if "path" in event:
-        event["path"] = event["path"].replace("/dev/genai/v0.0.1", "")
-    return serverless_wsgi.handle_request(app, event, context)
-```
-
-  * **Normalizes** the incoming API Gateway path.
-  * **Delegates** to `serverless_wsgi` for routing.
-
------
-
-## 4\. Accessing the Code in AWS
-
-  * **Region:** `us-east-1` (N. Virginia)
-  * **Lambda Function Name:** `groqapi`
-  * **Console URL:** [https://us-east-1.console.aws.amazon.com/lambda/home?region=us-east-1\#/functions/groqapi?tab=code](https://us-east-1.console.aws.amazon.com/lambda/home?region=us-east-1#/functions/groqapi?tab=code)
-  * **Main File:** `app.py`
-
------
-
-## 5\. Test Events
-
-Use these events in the AWS Lambda **Test** tab to validate behavior.
-
-### 5.1 `predict_categories` Test
-
+#### request Payload
 ```json
 {
-  "resource": "/predict_categories",
-  "path": "/predict_categories",
-  "httpMethod": "POST",
-  "headers": { "Content-Type": "application/json" },
-  "body": "{\"subject\": \"Help with opening a savings account\", \"description\": \"I want to understand how to open a savings account and what documents are needed.\"}",
-  "isBase64Encoded": false
+  "description": "Need help with tutoring in math"
 }
 ```
 
-### 5.2 `generate_answer` Test
+#### curl Command
+```bash
+curl -X POST https://<api-gateway-url>/predict-category \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Need help with tutoring in math"
+  }'
+```
+
+| Status | Body | When |
+| :--- | :--- | :--- |
+| 400 | `{"error": "Description is required"}` | Missing or blank `description` |
+| 502 | `{"error": "Category prediction failed", "code": "CATEGORY_PREDICTION_UNAVAILABLE"}` | Every model in the fallback chain failed |
+| 500 | `{"error": "Category prediction failed"}` | Any other failure. The exception type is logged; its text is not, because it can quote the description |
+
+#### Volunteer skills mode (issue #216)
+The Become a Volunteer wizard sends a volunteer's own description of their
+skills to the same endpoint with `"mode": "volunteer_skills"`. A request without
+`mode` (or with `mode` null or `""`) is answered exactly as above; any other
+`mode` value is a `400`.
 
 ```json
 {
-  "resource": "/generate_answer",
-  "path": "/generate_answer",
-  "httpMethod": "POST",
-  "headers": { "Content-Type": "application/json" },
-  "body": "{\"category\": \"Gardening\", \"subject\": \"Compost problem\", \"description\": \"My compost pile smells really bad. What should I do?\"}",
-  "isBase64Encoded": false
+  "description": "I'm a licensed electrician and I also do some plumbing on weekends.",
+  "mode": "volunteer_skills"
 }
 ```
 
------
+This mode makes one model call over every selectable leaf category, and can
+return skills from several unrelated areas. Unlike help requests, it does not
+apply the elderly keyword shortcut: "retired" describes the volunteer, not
+someone who needs care.
 
-## 6\. Future Enhancements & To-Do
+```json
+{
+  "statusCode": 200,
+  "body": {
+    "categories": [
+      {
+        "category_number": "3.3.3",
+        "category_name": "ELECTRICIAN",
+        "confidence": 0.95,
+        "hierarchy": "Housing Assistance > Repair Maintenance Support > Electrician",
+        "evidence": "licensed electrician",
+        "explanation": {
+          "user_said": "licensed electrician",
+          "matched_to": "Housing Assistance > Repair Maintenance Support > Electrician",
+          "why": "states a licensed electrical trade"
+        }
+      }
+    ],
+    "unmatched_skills": [],
+    "token_usage": { "...": "..." },
+    "cached": false,
+    "session": { "entries": [ "..." ] }
+  }
+}
+```
 
-  * Move Hardcoded Configs to Separate Files
-  * Add Code Comments and Documentation
-  * Add Unit and Integration Test Cases
-  * Improve Code Coverage
+| Guarantee | |
+| :--- | :--- |
+| `category_number` | Always a leaf in `utils/predict_category_list.py`. Never General (`0.0.0.0.0`), never a parent such as `4.3`, never repeated. |
+| Size and order | At most 6 items with confidence ≥ 0.5, highest first. Override with the `SKILL_SUGGESTION_MAX_RESULTS` and `SKILL_SUGGESTION_MIN_CONFIDENCE` environment variables. |
+| `evidence` | Optional. The phrase from the description that supports the suggestion, shown only if it is really in the text. |
+| `explanation` | Always present: `user_said` (the quote, or null), `matched_to` (the category path) and `why` (the model's short reason, or null). |
+| Medical (`5.1.*`) | Suggested only with a quote from the volunteer's own text; otherwise dropped. |
+| `unmatched_skills` | Always a list. Skills the volunteer stated that fit no category, e.g. `["accounting"]`. |
+| `categories: []` | A valid `200`: nothing matched. The web app keeps its manual picker. |
+| `session` | Always returned. Send it back unchanged with the next description from the same volunteer. |
+| `cached` | `true` when the description was already in the session: answered with no model call. |
+
+**Session memory.** The web app keeps the returned `session` for as long as
+the volunteer is in the wizard (component state or `sessionStorage`) and sends
+it with each call, as it already does with `conversation_history` for Generate
+Answer. Nothing is stored server-side. A repeated description costs no tokens;
+a new one sends only the new text to the model, and `categories` merges every
+description in the session (at most 12, `SKILL_SUGGESTION_MAX_SESSION_RESULTS`).
+
+```json
+{
+  "description": "I also tutor maths at weekends.",
+  "mode": "volunteer_skills",
+  "session": {
+    "entries": [
+      {
+        "text": "I'm a licensed electrician.",
+        "skills": [{"category": "3.3.3", "confidence": 0.95,
+                    "evidence": "licensed electrician", "reason": "states a licensed trade"}],
+        "unmatched_skills": []
+      }
+    ]
+  }
+}
+```
+
+| Status | Body | When |
+| :--- | :--- | :--- |
+| 400 | `{"error": "Description is required"}` | Missing or blank `description` |
+| 400 | `{"error": "Unsupported mode", "supported_modes": ["volunteer_skills"]}` | Unknown `mode` |
+| 502 | `{"error": "Skill suggestion failed", "code": "SKILL_SUGGESTION_UNAVAILABLE"}` | Every model in the fallback chain failed |
+
+The description is trimmed and capped at 2,000 characters. It is never logged,
+and neither is `evidence`, which quotes it. The unified router also reaches this
+mode as `"service": "suggest_skills"` (`lambda_function.suggest_skills_handler`).
+
+---
+
+### 2. Generate Subject
+Generates a short, descriptive subject line from a user's request details.
+
+#### request Payload
+```json
+{
+  "description": "Need help finding and leasing the best apartment  in San Jose under 1500$ budget"
+}
+```
+
+#### curl Command
+```bash
+curl -X POST https://<api-gateway-url>/generate-subject \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Need help finding and leasing the best apartment  in San Jose under 1500$ budget"
+  }'
+```
+
+---
+
+### 3. Generate Answer
+
+Follow-ups can use conversation history when the original request cannot be
+looked up. These responses include `source: "conversation"` and a `degraded` code:
+
+- `REQUEST_OWNER_MISSING`: `user_id` or `req_id` is missing; request lookup is skipped.
+- `REQUEST_NOT_FOUND`: no request matches the supplied user and request IDs.
+
+Without a follow-up, the existing 400/404 responses still apply.
+
+Generates a structured, context-aware response to a help request. Backs the
+**More Information** button on the Request Details page.
+
+The database is a *source* of the request text, not a precondition. Send the
+text you already have and the request row is never read; send identifiers and
+the row is read to fill in what is missing. See issue #169.
+
+#### request Payload — text supplied by the caller (no database read)
+```json
+{
+  "subject": "Need winter coats",
+  "description": "Two children, no warm clothing, snow forecast next week.",
+  "location": "Chicago",
+  "category": "Clothing",
+  "conversation_history": []
+}
+```
+
+#### request Payload — looked up from the request row
+```json
+{
+  "user_id": "SID-00-000-02-356",
+  "req_id": "REQ-00-000-000-0377",
+  "conversation_history": []
+}
+```
+
+`user_id` also accepts `userId`, `req_user_id`, `beneficiary_id`,
+`beneficiaryId` and `userDBid`. `req_id` also accepts `request_id`,
+`requestId` and `id`, which is what the Request Details page holds. At least
+one of the two payload styles must be satisfied: either `subject` **and**
+`description`, or `user_id` **and** `req_id`.
+
+#### Who can ask about a request
+
+`user_id` has to be one of the people the request belongs to: its creator or
+its beneficiary. Stewards, Admins and Super Admins see everyone's requests in
+their dashboards, so they can ask about any of them. For these roles `req_id`
+is enough, and `user_id` doesn't have to match.
+
+Their role comes from the login the web app sends in the `Authorization`
+header, once `services/cognito_token.py` has checked its signature, issuer, app
+client and expiry. A role written anywhere else in the request is ignored. The
+login is checked only when no request is found for that `user_id`. If it is
+missing or fails the check, the answer is the same as without a login.
+
+This needs two things that are set up outside this repository. Without either
+one, everyone gets the answer they would get without a login:
+
+- The API Gateway template for this route passes the `Authorization` header on.
+- The function has the settings `SAAYAM_COGNITO_USER_POOL_ID` and
+  `SAAYAM_COGNITO_CLIENT_IDS` (more than one is separated by commas).
+
+#### Response
+```json
+{ "answer": "<markdown>", "source": "request" }
+```
+
+This method uses **non-proxy** integration, so the client reads
+`response.body.answer`. `source` is `"request"` when the text came from the
+payload and `"database"` when it came from the request row.
+
+| Status | Meaning |
+|---|---|
+| 200 | Answer generated |
+| 400 | Neither text nor identifiers supplied, or the body is not a JSON object |
+| 404 | No request row for that `user_id` / `req_id` |
+| 503 | `REQUEST_STORE_UNAVAILABLE` — Postgres is down; retryable |
+| 502 | `ANSWER_GENERATION_FAILED` / `ANSWER_EMPTY` — the model failed |
+
+A model failure is never reported as a 200. Driver-level database errors are
+logged to CloudWatch and never returned to the caller.
+
+#### What the client must do with each status
+
+| Status | Client behaviour |
+| --- | --- |
+| `200` | Render `answer`. It is markdown. |
+| `400` | A payload bug — the request did not carry text *or* identifiers. Do not retry unchanged. |
+| `404` | The request genuinely does not exist. Do not retry. |
+| `503` | Postgres is down. The body carries `"retryable": true` — offer a retry rather than showing a permanent failure. |
+| `502` | Answer generation failed. Show "couldn't generate an answer", **not** the raw body. |
+
+The old behaviour returned `200` with the literal string
+`"Error: Failed to generate answer"` in `answer`, which the page rendered to
+the beneficiary as if it were advice, and which hid model outages from every
+metric. Clients must stop treating a `200` as proof of a usable answer and
+must branch on the status code.
+
+**Send the text when you have it.** The Request Details page already displays
+`subject` and `description`, so passing them means the answer does not depend
+on the request store being up at all. Sending only identifiers makes the call
+fail whenever Postgres is unavailable.
+
+#### Operational notes
+
+`utils/request_db.py` imports `psycopg2`, a compiled C extension, and is
+imported **lazily** inside the lookup rather than at module scope. At module
+scope a packaging problem in that one dependency took down every service in the
+deployment — including `predict_category` and `emergency_contacts`, which never
+touch the database — before any handler code could run.
+
+The handler logs the **key names** of the payload and never its values. A help
+request description carries health, housing and financial detail, and the
+headers carry the caller's token.
+
+`.github/scripts/deploy_lambda.sh` verifies the deployed function's Python
+runtime and fails the deploy on a mismatch, because a silent runtime drift is
+how the `psycopg2` breakage reached production in the first place.
+
+#### Regression tests covering this service
+
+| File | Proves |
+| --- | --- |
+| `test_generate_answer.py` | Every row of the status table above; that a payload carrying text performs **no** database call; that all identifier aliases resolve; and that no API key, host or provider name appears in any error body. |
+| `test_client_imports.py` | The module imports without the database driver present, so one dependency cannot take down the other services. |
+
+#### curl Command
+```bash
+curl -X POST https://<api-gateway-url>/generate-answer \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_id": "SID-00-000-02-356",
+    "req_id": "REQ-00-000-000-0377",
+    "conversation_history": []
+  }'
+```
+
+---
+
+### 4. Emergency Contacts
+Resolves matching emergency numbers based on query parameters (latitude/longitude, zipcode, or IP geolocation).
+
+#### request Payload (Body or Query string)
+```json
+{
+  "zip": "95112",
+  "country": "US",
+  "language": "en"
+}
+```
+
+#### curl Command (POST)
+```bash
+curl -X POST https://<api-gateway-url>/emergency-contacts \
+  -H "Content-Type: application/json" \
+  -d '{
+    "zip": "95112",
+    "country": "US",
+    "language": "en"
+  }'
+```
+
+#### curl Command (GET query fallback)
+```bash
+curl -X GET "https://<api-gateway-url>/emergency-contacts?zip=95112&country=US&language=en"
+```
+
+#### Response
+
+```json
+{
+  "services": {
+    "general_emergency": { "dial_number": "112", "display_number": "११२", "source": "directory", "is_fallback": false },
+    "fire":              { "dial_number": "101", "display_number": "१०१", "source": "directory", "is_fallback": false },
+    "women_helpline":    { "dial_number": "112", "display_number": "११२", "source": "general_emergency_fallback", "is_fallback": true }
+  },
+  "language": "hi",
+  "country": "IN",
+  "match_level": "country",
+  "resolved_location": { "country": "IN" },
+  "location_source": "country_param",
+  "display_location": "IN"
+}
+```
+
+For a browser position in Vienna the last three fields read:
+
+```json
+  "resolved_location": { "zip": "1010", "city": "Vienna", "state": null, "country": "AT" },
+  "location_source": "gps",
+  "display_location": "Vienna (AT)"
+```
+
+- `dial_number` is always ASCII and is what a click-to-call link must use.
+  `display_number` is the same number in the requested language's numerals.
+- `is_fallback` is `true` when the directory holds no entry for that service in
+  that country and the country's own general emergency line is being returned
+  instead. Label those rows as a general emergency line rather than presenting
+  them as the specific service.
+- `location_source` says how the location was found: `gps` (the browser's
+  position), `place` (a `zip`, `city` or `state` that was searched),
+  `city_directory` (a bare `city` found in the directory), `country_param` (the
+  `country` parameter) or `ip` (the caller's IP address). **`ip` is an
+  estimate**: a VPN, a phone hotspot or a roaming phone can place it in another
+  country, so show it as "Location estimated from your internet connection". It
+  can be `ip` even when the browser sent a position, if that position could not
+  be resolved (OpenStreetMap failed, or the point is at sea), so the client
+  cannot work this out on its own.
+- `display_location` is a ready-to-show place name, built only from the parts
+  that exist: "Vienna (AT)", "Osaka, Osaka Prefecture (JP)", "City of
+  Westminster, England (GB)", "Doha (QA)". It never contains "null". Prefer it to
+  assembling `resolved_location` yourself: countries name their regions
+  differently (state, prefecture, province), and city-states have none.
+- Place names are requested from OpenStreetMap in English ("Vienna", not "Wien").
+- Numbers never cross a border. If the country cannot be resolved, or the
+  country is not in the directory, the endpoint answers `404` rather than
+  returning another country's numbers. **Clients must render "unavailable" in
+  that case and must not substitute a default of their own** — a hardcoded
+  `911` or `988` is the safety violation described in
+  [issue #146](https://github.com/saayam-for-all/ai/issues/146).
+- Pass `service=<name>` to request a single service. Recognised names are
+  `general_emergency`, `police`, `ambulance`, `fire`, `disaster_management`,
+  `women_helpline`, `suicide_helpline`, `child_helpline`, `coastguard`,
+  `traffic_police`, `gendarmerie`, `gas_leak` and `general_emergency_alternate`.
+- In a JSON body, a list, an object or `true`/`false` where text belongs
+  (`zip`, `city`, `state`, `country`, `service`, `language`) is treated as not
+  sent, and a number is read as text, so a malformed body cannot turn a lookup
+  into a `500`.
+
+Provenance for the numbers in `services/emergency_numbers.json` is recorded in
+[`docs/emergency_numbers_provenance.md`](docs/emergency_numbers_provenance.md).
+
+#### Status codes
+
+| Code | Meaning | What the client should do |
+| --- | --- | --- |
+| `200` | Numbers resolved for the requested country. | Render them. Label any row with `is_fallback: true` as a general emergency line. |
+| `404` | The country could not be resolved, or is not in the directory. **No numbers are returned.** | Render "unavailable". **Never substitute a default.** |
+| `500` | The lookup itself failed. Body is `{"error": "Emergency services lookup failed"}`. | Render "unavailable" and retry. Detail is in CloudWatch, deliberately not in the response. |
+
+This method is the only one on **Lambda PROXY integration**, so its body is a
+JSON **string**. Returning an object body here is what made API Gateway reject
+our own response and surface an undiagnosable `502` — the failure reported in
+[issue #146](https://github.com/saayam-for-all/ai/issues/146). Every path,
+including the error paths and the router fallback, now goes through
+`_proxy_response`.
+
+#### Resolution order
+
+`lat`/`lng` (reverse geocoded) → `zip`/`city`/`state` (geocoded) → bare `city`
+matched in the directory, but **only when exactly one country contains it** →
+caller IP. The caller IP also takes over when the coordinates resolve to no
+country (a point at sea), and its answer then replaces the position's entirely.
+An explicit `country` overrides all of the above and **discards**
+finer-grained fields resolved elsewhere, so a city belonging to a different
+country cannot match by coincidence. A `country` that only confirms the
+position's own country changes nothing, and `location_source` stays `gps`.
+
+Within a country: the requested state or city entry, else that **same
+country's** `general_emergency` line, marked `is_fallback: true`. There is no
+step that leaves the country.
+
+#### Logs
+
+Every request writes these lines to CloudWatch (log group
+`/aws/lambda/emergency_number_api`), each prefixed with the Lambda request ID:
+- `emergency request:` what was sent (whether GPS was present, and the names of
+  the parameters received);
+- one line per OpenStreetMap or ipinfo lookup, with the result or the reason it
+  failed (`timeout`, `HTTP 429 (rate limited)`, `HTTP 503`, `network error`);
+- `emergency response:` the status, country, `match_level`, how the location was
+  found (`source=`) and the numbers returned, or why it was a `404`. A `500`
+  logs its traceback as one record, so CloudWatch shows it as one event.
+
+What is kept out of the logs:
+- **Coordinates** are rounded to one decimal (about 11 km).
+- **A zip code** keeps only its first three characters (`560*`): a full UK
+  postcode or a US ZIP+4 can point to a handful of addresses.
+- **An IP address** loses its last part (`203.0.113.x`); IPv6 is cut to its
+  `/48`.
+- **Headers and login tokens** are never logged.
+
+Everything else the caller sends (city, state, country, service, language) is
+logged in quotes, cut after 80 characters, with line breaks and other
+invisible characters escaped, so a value can never start a log line of its own
+or pass for one of ours. Place names from OpenStreetMap and ipinfo are escaped
+the same way.
+
+The level is INFO; set the environment variable `EMERGENCY_LOG_LEVEL` (e.g.
+`WARNING`) to change it. A value that is not a level name falls back to INFO.
+
+#### Known limitation
+
+`country` is matched as an **ISO 3166 alpha-2 code** (`DE`, `IN`, `BR`).
+Full country *names* resolve only through a small alias map covering the United
+States, India, the United Kingdom and the UAE, so `?country=DE` resolves but
+`?country=Germany` returns `404`. This is pre-existing behaviour and it fails
+*safely* — no numbers rather than the wrong country's — but callers should send
+the alpha-2 code. Widening this is tracked as remaining work on issue #146.
+
+#### Regression tests covering this service
+
+| File | Proves |
+| --- | --- |
+| `test_emergency_dataset.py` | Every entry in the shipped directory is well-formed: no empty or undialable value, no number belonging to another country. |
+| `test_emergency_locale.py` | Resolution order, within-country fallback, `is_fallback` flagging, per-service match level, and numeral localisation. |
+| `test_response_contract.py` | The proxy envelope, including on the error paths, so the `502` cannot come back. |
+| `test_emergency_s3_reader.py` | Loading the directory from S3: one attempt that fits the function timeout, the warm-container cache, and the fallback to the bundled copy when S3 fails or returns a malformed or incomplete object. |
+| `test_emergency_logging.py` | What each request logs, that exact coordinates, full IP addresses, full zip codes and login tokens never reach the log, and that text from a caller or a geocoder cannot break a log line. |
+| `test_emergency_location_fields.py` | `location_source` and `display_location`, English place names, the IP fallback for a position with no country, and that the older fields keep their shape. |
+
+---
+
+### 5. More Organizations
+Returns 6 verified organizations (3 nonprofit, 3 for-profit) close to the user's location related to their request.
+
+**This endpoint has a second consumer outside this repository.** The data
+team's `saayam-org-aggregator` serves `v1/ml/orgAggregatorList` for the Request
+Details **Organizations** tab, and reaches this function by direct
+`lambda.invoke` rather than through API Gateway:
+
+```python
+# saayam-for-all/data : data-engineering/src/saayam-org-aggregator/helpers.py
+response = lambda_client.invoke(
+    FunctionName="More_Org_GenAI_Py_v3126",
+    Payload=json.dumps({"subject": ..., "description": ..., "location": ...}),
+)
+orgs = pd.DataFrame(json.loads(response["Payload"].read())["body"]["organizations"])
+```
+
+Two things follow, and both are pinned by `test_org_search_contract.py`:
+
+* `body` **must stay a JSON object**, not a string. Serialising it breaks the
+  Organizations tab from a different repository (this is what PR #165 would
+  have done before PR #166 reverted it).
+* The field names below are a **contract**, not an implementation detail.
+  Renaming or dropping one is a cross-team change. See issue #170.
+
+#### request Payload
+```json
+{
+  "subject": "shelter",
+  "description": "i am on the streets now i dont have a place to stay please help",
+  "location": "San Jose, CA",
+  "category": "Housing"
+}
+```
+
+`subject` and `location` are optional — `location` defaults to
+`"United States"`. `category` is optional and, when the aggregator passes the
+one it already resolved for its database half, seeds the `causes` field.
+
+#### Response
+```json
+{
+  "organizations": [
+    {
+      "organization_name": "Second Harvest Food Bank",
+      "org_type": "nonprofit",
+      "size": "large",
+      "rating": 4.8,
+      "location": "San Jose, CA",
+      "contact": "+1-408-555-0100",
+      "email": "info@example.org",
+      "source": "https://www.charitynavigator.org/example",
+      "web_url": "https://example.org",
+      "mission": "...",
+      "description": "...",
+      "relevance": "...",
+      "causes": "Food Security"
+    }
+  ]
+}
+```
+
+Every field in `utils.search_orgs.ORGANIZATION_FIELDS` is present on every row,
+even when the model omits it, so a caller building a DataFrame never gets a
+ragged frame. `rating` is always a float clamped to 0.0–5.0 with one decimal
+(a 0–100 source score is divided by 20); `size` is `small`/`medium`/`large` or
+empty; `org_type` is `nonprofit`/`for-profit` or empty.
+
+| Status | Meaning |
+|---|---|
+| 200 | Organizations found |
+| 400 | `description` missing |
+| 502 | `ORG_SEARCH_UNAVAILABLE` — every model provider failed |
+
+The search tries **Groq first, then Gemini**. A single-provider outage no
+longer takes the Organizations tab down. `organizations` is present as `[]`
+even on the error responses, so a caller that reads it before checking the
+status gets an empty list rather than a `KeyError`.
+
+#### This endpoint is the GenAI half of `orgAggregatorList`
+
+The data team's `saayam-org-aggregator` Lambda invokes this function directly
+behind `v1/ml/orgAggregatorList` and reads `payload["body"]["organizations"]`.
+That makes the envelope and the field names a **contract**, not an
+implementation detail. Two consequences:
+
+- The body stays a JSON **object**. This method is on **non-proxy**
+  integration, so API Gateway returns the structure as-is and the caller reads
+  `body.organizations` directly. Serialising the body to a string here would
+  turn every one of those reads into `undefined`.
+- The 13 names in `utils.search_orgs.ORGANIZATION_FIELDS` are fixed. Renaming
+  or dropping one silently breaks a consumer in a different repository, so
+  `test_org_search_contract.py` pins them.
+
+This answers open question **D15** in the BRD for
+[issue #170](https://github.com/saayam-for-all/ai/issues/170): the Lambda GenAI
+owes for `orgAggregatorList` is this one, `search_orgs`.
+
+The service is reachable under `search_orgs`, `search_org` and
+`find_nonprofits`.
+
+#### Normalisation rules and their edges
+
+Model output is prose, so every row is coerced before it leaves:
+
+| Field | Rule |
+| --- | --- |
+| `rating` | Float clamped to `0.0`–`5.0`, one decimal. A value above `5` is read as a 0–100 score and divided by 20. Anything unparseable becomes `0.0`. |
+| `size` | `small` / `medium` / `large`, else empty. |
+| `org_type` | `nonprofit` / `for-profit`, else empty. |
+| `location` | Falls back to the request's `location` when the model omits it. |
+| `causes` | Seeded from the request's `category` when the model omits it. |
+| all others | Present as `""` rather than absent. |
+
+**Known edge:** because any rating above `5` is treated as a 0–100 score, a
+model that answers on a 0–10 scale has `7.5` rewritten to `0.4`. Ratings are
+only as trustworthy as the source the model cites, and no caller should rank
+organizations on this field alone.
+
+#### Regression tests covering this service
+
+| File | Proves |
+| --- | --- |
+| `test_org_search_contract.py` | The body is an object; all 13 field names are present on every row even when the model returns a ragged one; the Groq to Gemini fallback; and that a total outage returns `502` with `ORG_SEARCH_UNAVAILABLE` and `organizations: []` rather than a silent empty `200`. |
+
+#### curl Command
+```bash
+curl -X POST https://<api-gateway-url>/more-organizations \
+  -H "Content-Type: application/json" \
+  -d '{
+    "subject": "shelter",
+    "description": "i am on the streets now i dont have a place to stay please help",
+    "location": "San Jose, CA"
+  }'
+```
+
+---
+
+## Testing
+
+The suite is hermetic: no API keys, no AWS credentials, and no network access.
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
+```
+
+A clean run is **63 tests** in about a second. Run one slice with a marker —
+`python -m pytest -m contract` is the one to start from for any web-client bug
+report, because contract tests mirror what the browser actually sees.
+
+| Marker | Scope |
+| --- | --- |
+| `unit` | One function, collaborators mocked, no I/O. |
+| `contract` | The Lambda event in, the JSON envelope out. |
+| `dataset` | The shipped data files, such as `services/emergency_numbers.json`. |
+| `integration` | Several modules together, still hermetic. Routing and blast radius. |
+| `needs_network` | Hits a live service. **Excluded from the default run and from CI.** |
+
+`tests/conftest.py` fails any unmarked test that opens a URL, so the suite
+cannot start depending on a third party's uptime by accident.
+
+| Document | What it is for |
+| --- | --- |
+| [`docs/testing/QA_RUNBOOK.md`](docs/testing/QA_RUNBOOK.md) | Run the suite and interpret the result with no prior context. |
+| [`docs/testing/TEST_CATALOGUE.md`](docs/testing/TEST_CATALOGUE.md) | What each test protects. Generated by `tools/gen_test_catalogue.py`. |
+| [`docs/testing/COVERAGE.md`](docs/testing/COVERAGE.md) | Current coverage, the CI threshold, and what is deliberately uncovered. |
+| [`docs/testing/REGRESSION_AUDIT.md`](docs/testing/REGRESSION_AUDIT.md) | Per-issue: the defect, the fix, the covering tests, the residual risk. |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed and the behaviour difference a tester can observe. |
+
+Every pull request into `dev` runs the full suite and the coverage gate. Build
+and deploy are skipped on pull requests, so a PR never touches AWS.
+
+---
+
+## CI/CD GitHub Actions Deployment
+
+Any push to the `dev` branch triggers the multi-job parallel deploy workflow defined in `.github/workflows/deploy_aws_lambda.yml`. 
+
+To ensure successful deployments, define the respective AWS credentials (`*_ACCESS_KEY`, `*_SECRET_KEY`, and `*_LAMBDA_ARN`) as repository action secrets in GitHub.
